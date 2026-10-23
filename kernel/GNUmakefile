@@ -22,4 +22,4 @@ all:
 
 .PHONY: install
 install:
-	cp $(BUILD_DIR)/$(RUST_TARGET)/$(RUST_PROFILE_SUBDIR)/kernel $(DESTDIR)/$(OUTPUT)
+	install -D $(BUILD_DIR)/$(RUST_TARGET)/$(RUST_PROFILE_SUBDIR)/kernel $(DESTDIR)/$(OUTPUT)

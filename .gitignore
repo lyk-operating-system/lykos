@@ -1,9 +1,12 @@
 # Editors
-/.vscode
-/.zed
+/.vscode/
+/.zed/
 
 # Chariot
-.chariot-cache
+/.chariot-cache/
+/.chariot-rootfs/
+/.luarc.json
 
-# QEMU
-qemu
+# Deployment files for QEMU
+/deploy/
+/qemu/

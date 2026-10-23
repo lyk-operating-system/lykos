@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 ARCH="${1:-x86_64}" # Fallback to x86_64 if no arch is provided.
-LYKOS_ISO=$(chariot --option arch=${ARCH} path -r custom/image)/lykos.iso
+ISO="deploy/lykos.iso"
 OVMF="qemu/edk2-ovmf/ovmf-code-${ARCH}.fd"
 
 QEMU_FLAGS=(
@@ -9,7 +9,7 @@ QEMU_FLAGS=(
     -smp 4
     -no-shutdown
     -no-reboot
-    -cdrom "$LYKOS_ISO"
+    -cdrom "$ISO"
     -boot d
     -d int
     -D qemu/log.txt
@@ -17,6 +17,9 @@ QEMU_FLAGS=(
     -monitor stdio
     -bios "$OVMF"
 )
+
+# Fetch ISO
+chariot install --allow-new-profiles --force image deploy
 
 # Fetch OVMF
 if [ ! -f "$OVMF" ]; then
@@ -26,8 +29,15 @@ if [ ! -f "$OVMF" ]; then
 fi
 
 # Run QEMU
-if [ "$ARCH" = "x86_64" ]; then
-    qemu-system-x86_64 -M q35 "${QEMU_FLAGS[@]}"
-elif [ "$ARCH" = "aarch64" ]; then
-    qemu-system-aarch64 -M virt,gic-version=2 -cpu cortex-a72 -device ramfb -device qemu-xhci "${QEMU_FLAGS[@]}"
-fi
+case "$ARCH" in
+    x86_64)
+        qemu-system-x86_64 -M q35 "${QEMU_FLAGS[@]}"
+        ;;
+    aarch64)
+        qemu-system-aarch64 -M virt,gic-version=2 -cpu cortex-a72 -device ramfb -device qemu-xhci "${QEMU_FLAGS[@]}"
+        ;;
+    *)
+        echo "Unsupported architecture: $ARCH" >&2
+        exit 1
+        ;;
+esac
