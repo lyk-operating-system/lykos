@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
+#![feature(negative_impls)]
 #![feature(offset_of_enum)]
+#![feature(stmt_expr_attributes)]
 
 mod arch;
 mod boot;
@@ -11,6 +13,7 @@ mod percpu;
 mod print;
 mod sync;
 mod sys;
+mod utils;
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kernel_main() -> ! {

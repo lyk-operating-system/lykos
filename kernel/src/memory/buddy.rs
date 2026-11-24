@@ -1,39 +1,25 @@
-use core::mem::offset_of;
-use core::ptr::{NonNull, null_mut};
-use core::sync::atomic::AtomicU16;
-
-use limine::memory_map::EntryType;
-use utils::collections::list::{List, ListNode};
-
 use crate::boot::MEMORYMAP_REQUEST;
-use crate::memory::page::{MAX_PAGE_ORDER, Page, PageState};
-use crate::memory::{PAGE_SIZE, PhysAddr, hhdm_offset};
+use crate::memory::page::{MAX_PAGE_ORDER, PAGE_DATABASE, Page, PageDb, PageKind};
+use crate::memory::{PAGE_SIZE, hhdm_offset};
 use crate::println;
 use crate::sync::spinlock::Spinlock;
+use crate::utils::collections::list::{List, ListNode};
+use core::mem::{ManuallyDrop, offset_of};
+use core::ptr::{NonNull, null_mut};
+use core::sync::atomic::Ordering;
+use limine::memory_map::EntryType;
 
-struct PageDb {
-    pages: *mut Page,
-    page_count: usize,
-}
-
-unsafe impl Sync for PageDb {}
-
-static mut PAGE_DATABASE: PageDb = PageDb {
-    pages: core::ptr::null_mut(),
-    page_count: 0,
-};
-
-const PAGE_LIST_NODE_OFF: usize = offset_of!(Page, state.Free.list_node);
+const PAGE_LIST_NODE_OFF: usize = offset_of!(Page, data);
 
 struct BuddyAllocator {
-    levels: [List<Page, PAGE_LIST_NODE_OFF>; MAX_PAGE_ORDER + 1],
+    levels: [List<Page, PAGE_LIST_NODE_OFF>; (MAX_PAGE_ORDER + 1) as usize],
 }
 
 impl BuddyAllocator {
     pub const fn new() -> Self {
         const INIT: List<Page, PAGE_LIST_NODE_OFF> = List::new();
         Self {
-            levels: [INIT; MAX_PAGE_ORDER + 1],
+            levels: [INIT; (MAX_PAGE_ORDER + 1) as usize],
         }
     }
 }
@@ -53,15 +39,15 @@ pub fn init() {
 
     print_memory_map();
 
-    /*
-     * Find the last physical memory address we need to track.
-     * This means skipping BAD_MEMORY and RESERVED.
-     */
+    // Find the last physical memory address we need to track.
     let mut max_phys = 0;
     for entry in memory_map_response.entries() {
-        if matches!(
+        if !matches!(
             entry.entry_type,
-            EntryType::BAD_MEMORY | EntryType::RESERVED
+            EntryType::USABLE
+                | EntryType::BOOTLOADER_RECLAIMABLE
+                | EntryType::ACPI_RECLAIMABLE
+                | EntryType::EXECUTABLE_AND_MODULES
         ) {
             continue;
         }
@@ -102,18 +88,9 @@ pub fn init() {
         "No usable memory regeion large enough for the page database"
     );
 
-    // Set each page's address and mark them as used for now.
+    // Zero-init marks all pages as PageKind::Reserved (0) with 0 order/refcount.
     unsafe {
-        for i in 0..page_count {
-            pages_ptr.add(i).write(Page {
-                addr: PhysAddr(i * PAGE_SIZE),
-                order: 0,
-                state: PageState::Used {
-                    mapcount: AtomicU16::new(0),
-                    children: AtomicU16::new(0),
-                },
-            });
-        }
+        pages_ptr.write_bytes(0, page_count);
 
         PAGE_DATABASE = PageDb {
             pages: pages_ptr,
@@ -124,8 +101,8 @@ pub fn init() {
     let mut allocator = BuddyAllocator::new();
 
     /*
-     * Iterate through each entry and set the pages corresponding to a usable memory entry as free
-     * using greedy.
+     * Iterate through each entry and set the pages corresponding to a usable
+     * memory entry as free using greedy.
      */
     for entry in memory_map_response.entries() {
         if entry.entry_type != EntryType::USABLE {
@@ -152,14 +129,11 @@ pub fn init() {
 
             unsafe {
                 let page_ptr = PAGE_DATABASE.pages.add(idx);
-                let page = &mut *page_ptr;
-
-                page.order = order;
-                page.state = PageState::Free {
-                    list_node: ListNode::default(),
-                };
-
-                allocator.levels[order].push_end(NonNull::new_unchecked(page_ptr));
+                (*page_ptr).order.store(order, Ordering::Relaxed);
+                (*page_ptr).set_kind(PageKind::Free);
+                (*page_ptr).set_refcount(0);
+                (*(*page_ptr).data.get()).free_node = ManuallyDrop::new(ListNode::default());
+                allocator.levels[order as usize].push_end(NonNull::new_unchecked(page_ptr));
             }
 
             addr += span;
@@ -172,60 +146,74 @@ pub fn init() {
     println!("Buddy allocator initialized.");
 }
 
-pub fn alloc(order: usize) -> Option<NonNull<Page>> {
+pub fn alloc(order: u8) -> Option<&'static Page> {
     debug_assert!(order <= MAX_PAGE_ORDER);
 
     let mut allocator = BUDDY_ALLOCATOR.lock();
 
     let mut i = order;
-    while allocator.levels[i].is_empty() {
+    while allocator.levels[i as usize].is_empty() {
         i += 1;
         if i > MAX_PAGE_ORDER {
             return None;
         }
     }
 
-    let page = unsafe { allocator.levels[i].pop_front()?.as_mut() };
+    let page = unsafe { allocator.levels[i as usize].pop_front()?.as_ref() };
+    let idx = page.get_addr().as_usize() / PAGE_SIZE;
 
-    let idx = page.addr.as_usize() / PAGE_SIZE;
     // Split page if needed.
     while i > order {
         // When splitting we modify the metadata of the page on the right.
         let r_idx = idx ^ (1 << (i - 1));
 
         unsafe {
-            let r_page_ptr = PAGE_DATABASE.pages.add(r_idx);
-            let r_page = &mut *r_page_ptr;
-            r_page.order = i - 1;
-            r_page.state = PageState::Free {
-                list_node: ListNode::default(),
-            };
+            let r_page = PAGE_DATABASE.pages.add(r_idx);
+            (*r_page).order.store(i - 1, Ordering::Relaxed);
+            (*r_page).set_kind(PageKind::Free);
+            (*r_page).set_refcount(0);
+            (*(*r_page).data.get()).free_node = ManuallyDrop::new(ListNode::default());
 
-            allocator.levels[i - 1].push_end(NonNull::new_unchecked(r_page_ptr));
+            allocator.levels[(i - 1) as usize].push_end(NonNull::new_unchecked(r_page));
         }
 
         i -= 1;
     }
 
-    unsafe {
-        let ret_ptr = PAGE_DATABASE.pages.add(idx);
-        let ret = &mut *ret_ptr;
-        ret.order = order;
-        ret.state = PageState::Used {
-            mapcount: AtomicU16::new(0),
-            children: AtomicU16::new(0),
-        };
+    page.order.store(order, Ordering::Relaxed);
+    page.set_kind(PageKind::Kernel);
+    page.set_refcount(1);
 
-        Some(NonNull::new_unchecked(ret_ptr))
+    for t in 1..(1usize << order) {
+        unsafe {
+            let tail = &*PAGE_DATABASE.pages.add(idx + t);
+            (*tail.data.get()).compound_head = page as *const Page as *mut Page;
+            tail.set_kind(PageKind::Tail);
+        }
     }
+
+    Some(page)
 }
 
-pub fn free(page: NonNull<Page>) {
+pub fn free(page: &'static Page) {
+    debug_assert!(!page.is_free(), "Double free of physical page");
+    debug_assert!(
+        page.kind() != PageKind::Tail,
+        "Cannot free a tail page directly"
+    );
+
     let mut allocator = BUDDY_ALLOCATOR.lock();
 
     unsafe {
-        let mut idx = page.as_ref().addr.as_usize() / PAGE_SIZE;
-        let mut i = page.as_ref().order;
+        let mut idx = page.get_addr().as_usize() / PAGE_SIZE;
+        let mut i = page.order.load(Ordering::Relaxed);
+
+        // Clear lingering tail page metadata.
+        for t in 1..(1usize << i) {
+            let tail = &*PAGE_DATABASE.pages.add(idx + t);
+            tail.set_kind(PageKind::Reserved);
+            (*tail.data.get()).compound_head = null_mut();
+        }
 
         // Merge pages if needed.
         while i < MAX_PAGE_ORDER {
@@ -235,15 +223,10 @@ pub fn free(page: NonNull<Page>) {
             }
 
             let buddy_ptr = PAGE_DATABASE.pages.add(b_idx);
-            let buddy = &mut *buddy_ptr;
+            let buddy = &*buddy_ptr;
 
-            if matches!(buddy.state, PageState::Free { .. }) && buddy.order == i {
-                allocator.levels[i].remove(NonNull::new_unchecked(buddy_ptr));
-
-                buddy.state = PageState::Used {
-                    mapcount: AtomicU16::new(0),
-                    children: AtomicU16::new(0),
-                };
+            if buddy.is_free() && buddy.order.load(Ordering::Relaxed) == i {
+                allocator.levels[i as usize].remove(NonNull::new_unchecked(buddy_ptr));
 
                 // We always follow the page on the left.
                 if idx > b_idx {
@@ -255,29 +238,13 @@ pub fn free(page: NonNull<Page>) {
             }
         }
 
-        let page_ptr = PAGE_DATABASE.pages.add(idx);
-        let page = &mut *page_ptr;
-        page.order = i;
-        page.state = PageState::Free {
-            list_node: ListNode::default(),
-        };
+        let head = PAGE_DATABASE.pages.add(idx);
+        (*head).order.store(i, Ordering::Relaxed);
+        (*head).set_kind(PageKind::Free);
+        (*head).set_refcount(0);
+        (*(*head).data.get()).free_node = ManuallyDrop::new(ListNode::default());
 
-        allocator.levels[i].push_end(NonNull::new_unchecked(page_ptr));
-    }
-}
-
-pub fn get_page(addr: PhysAddr) -> Option<NonNull<Page>> {
-    unsafe {
-        debug_assert!(addr.is_aligned_to(PAGE_SIZE));
-
-        let idx = addr.as_usize() / PAGE_SIZE;
-        debug_assert!(idx < PAGE_DATABASE.page_count);
-
-        let page_ptr = PAGE_DATABASE.pages.add(idx);
-        let page = &mut *page_ptr;
-        debug_assert!(matches!(page.state, PageState::Used { .. }));
-
-        Some(NonNull::new_unchecked(page_ptr))
+        allocator.levels[i as usize].push_end(NonNull::new_unchecked(head));
     }
 }
 

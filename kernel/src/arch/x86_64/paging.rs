@@ -1,11 +1,11 @@
-use bitflags::bitflags;
-use core::{arch::asm, ptr::null_mut};
-
 use crate::memory::{
     GIB, KIB, MIB, PAGE_SIZE, PhysAddr, VirtAddr, VmCache, VmProtection,
-    buddy::{self, get_page},
+    buddy::{self},
     hhdm_offset,
+    page::{Page, PageKind},
 };
+use bitflags::bitflags;
+use core::{arch::asm, ptr::null_mut};
 
 type Pte = u64;
 
@@ -14,6 +14,11 @@ const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const PAGE_4KIB: usize = 4 * KIB;
 const PAGE_2MIB: usize = 2 * MIB;
 const PAGE_1GIB: usize = 1 * GIB;
+
+fn init_pt_page(page: &Page, used_entries: i32) {
+    page.set_mapcount(used_entries);
+    page.set_kind(PageKind::PageTable);
+}
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -78,12 +83,15 @@ pub struct Map {
     pml4: *mut Pte,
 }
 
+unsafe impl Send for Map {}
+
 static mut HIGHER_HALF_ENTRIES: [Pte; 256] = [0; 256];
 
 impl Map {
     pub fn new() -> Option<Self> {
-        let table = unsafe { buddy::alloc(0)?.as_ref() };
-        let table_phys = table.addr.as_usize();
+        let table = buddy::alloc(0)?;
+        init_pt_page(table, 0);
+        let table_phys = table.get_addr().as_usize();
         let table_virt = table_phys + hhdm_offset();
 
         unsafe {
@@ -159,7 +167,7 @@ impl Map {
                         }
 
                         buddy::free(
-                            buddy::get_page(PhysAddr(allocated_tables[j] as usize - hhdm_offset()))
+                            Page::from_phys(PhysAddr(allocated_tables[j] as usize - hhdm_offset()))
                                 .unwrap(),
                         );
                     }
@@ -183,10 +191,9 @@ impl Map {
             *entry_ptr = (paddr.as_usize() as u64) | leaf_flags.bits();
 
             if !is_present {
-                let page = get_page(PhysAddr(current_table as usize - hhdm_offset()))
-                    .unwrap()
-                    .as_ref();
-                page.inc_children();
+                let page =
+                    Page::from_phys(PhysAddr(current_table as usize - hhdm_offset())).unwrap();
+                page.inc_mapcount();
             }
         }
 
@@ -278,21 +285,18 @@ fn get_next_level(
         return None;
     }
 
-    let page = unsafe { buddy::alloc(0)?.as_ref() };
-    let page_phys = page.addr.as_usize();
+    let page = buddy::alloc(0)?;
+    init_pt_page(page, 0);
+    let page_phys = page.get_addr().as_usize();
     let page_virt = page_phys + hhdm_offset();
 
     unsafe {
         core::ptr::write_bytes(page_virt as *mut u8, 0, PAGE_SIZE);
         *table.add(index) = (page_phys as u64) | flags.bits();
-    }
 
-    let parent_block = unsafe {
-        buddy::get_page(PhysAddr(table as usize - hhdm_offset()))
-            .unwrap()
-            .as_ref()
-    };
-    parent_block.inc_children();
+        let parent_block = Page::from_phys(PhysAddr(table as usize - hhdm_offset())).unwrap();
+        parent_block.inc_mapcount();
+    }
 
     Some((page_virt as *mut Pte, true))
 }
@@ -308,8 +312,9 @@ fn split_huge_pte(entry: Pte, level: usize) -> Option<Pte> {
         _ => panic!("Invalid huge PTE level!"),
     };
 
-    let page = unsafe { buddy::alloc(0)?.as_ref() };
-    let page_phys = page.addr.as_usize();
+    let page = buddy::alloc(0)?;
+    init_pt_page(page, 512);
+    let page_phys = page.get_addr().as_usize();
     let page_virt = page_phys + hhdm_offset();
 
     unsafe {
@@ -328,8 +333,6 @@ fn split_huge_pte(entry: Pte, level: usize) -> Option<Pte> {
         unsafe { *((page_virt as *mut Pte).add(i)) = (child_phys as u64) | child_flags.bits() }
     }
 
-    page.set_children(512);
-
     let mut table_flags = flags;
     table_flags.remove(PteFlags::HUGE);
     table_flags.remove(PteFlags::GLOBAL);
@@ -341,12 +344,10 @@ fn split_huge_pte(entry: Pte, level: usize) -> Option<Pte> {
 pub fn init() {
     for i in 0..256 {
         // Pre-allocate PML3 tables.
-        let table = unsafe {
-            buddy::alloc(0)
-                .expect("Could not preallocate PML3 tables for higher half entries!")
-                .as_ref()
-        };
-        let table_phys = table.addr.as_usize();
+        let table =
+            buddy::alloc(0).expect("Could not preallocate PML3 tables for higher half entries!");
+        init_pt_page(table, 0);
+        let table_phys = table.get_addr().as_usize();
         let table_virt = table_phys + hhdm_offset();
 
         unsafe {

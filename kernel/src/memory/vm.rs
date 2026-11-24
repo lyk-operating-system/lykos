@@ -5,6 +5,7 @@ use crate::{
     boot::KERNEL_ADDRESS_REQUEST,
     memory::{GIB, MIB, PhysAddr, VirtAddr, VmCache, VmProtection, hhdm_offset},
     println,
+    sync::spinlock::Spinlock,
 };
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -57,6 +58,8 @@ impl AddrSpace {
     }
 }
 
+pub static KERNEL_ADDR_SPACE: Spinlock<Option<AddrSpace>> = Spinlock::new(None);
+
 pub fn init() {
     paging::init();
 
@@ -83,5 +86,7 @@ pub fn init() {
     );
 
     kernel_addr_space.map.load_map();
+    *KERNEL_ADDR_SPACE.lock() = Some(kernel_addr_space);
+
     println!("Virtual memory initialized.");
 }
