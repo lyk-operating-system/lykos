@@ -69,13 +69,13 @@ pub fn cpu_local_base() -> *mut u8 {
         asm!(
             "mov {}, gs:[0]",
             out(reg) ptr,
-            options(nostack, preserves_flags, readonly),
+            options(nostack, preserves_flags),
         );
     }
     ptr
 }
 
 #[inline(always)]
-pub fn set_cpu_local_base(base: *mut u8) {
+pub unsafe fn set_cpu_local_base(base: *mut u8) {
     unsafe { msr::write(msr::Msr::GsBase, base as u64) }
 }

@@ -16,6 +16,8 @@ mod sys;
 unsafe extern "C" fn kernel_main() -> ! {
     assert!(boot::BASE_REVISION.is_supported());
 
+    arch::init::init_bootstrap_cpu();
+
     memory::buddy::init();
     memory::vm::init();
 

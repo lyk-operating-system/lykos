@@ -3,9 +3,9 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::{arch::lcpu::cpu_local_base, memory::PAGE_SIZE};
+use crate::{arch::lcpu::cpu_local_base, memory::PAGE_SIZE, sys::cpu::Cpu};
 
-static NEXT_OFFSET: AtomicUsize = AtomicUsize::new(1024);
+static NEXT_OFFSET: AtomicUsize = AtomicUsize::new(size_of::<Cpu>());
 
 pub struct PerCpu<T> {
     offset: usize,
@@ -17,6 +17,7 @@ unsafe impl<T> Sync for PerCpu<T> {}
 impl<T> PerCpu<T> {
     pub fn new() -> Self {
         let size = size_of::<T>();
+        debug_assert!(size > 0);
         let align = align_of::<T>();
 
         let offset = NEXT_OFFSET
@@ -36,12 +37,28 @@ impl<T> PerCpu<T> {
         }
     }
 
-    /// Retrieves a mutable reference to the current CPU's local data.
-    /// # Warning
-    /// Preemption must be disabled before calling this function.
-    pub fn get_local(&self) -> &mut T {
-        let base = cpu_local_base();
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
 
+    /// Returns a raw pointer to the current CPU's local data.
+    /// # Safety
+    /// Safe to call with preemption enabled if only used with atomic/cmpxchg ops
+    /// or after verifying CPU residency.
+    #[inline]
+    pub fn local_ptr(&self) -> *mut T {
+        let base = cpu_local_base();
+        unsafe { base.add(self.offset).cast::<T>() }
+    }
+
+    /// Returns a mutable reference to the current CPU's local data.
+    /// # Safety
+    /// Interrupts and preemption MUST be disabled, and no other reference
+    /// to this `PerCpu<T>` instance on the current CPU may exist.
+    #[inline]
+    pub unsafe fn local_mut(&self) -> &mut T {
+        let base = cpu_local_base();
         unsafe { &mut *base.add(self.offset).cast::<T>() }
     }
 }

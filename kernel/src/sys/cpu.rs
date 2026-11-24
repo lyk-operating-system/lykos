@@ -4,3 +4,13 @@ pub struct Cpu {
     pub self_ptr: *mut Cpu,
     pub cpu_id: usize,
 }
+
+impl Cpu {
+    pub const fn new(self_ptr: *mut Cpu, cpu_id: usize) -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            self_ptr,
+            cpu_id,
+        }
+    }
+}
