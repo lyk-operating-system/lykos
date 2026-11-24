@@ -1,3 +1,4 @@
+pub mod atomic;
 pub mod init;
 pub mod ioport;
 pub mod lcpu;
