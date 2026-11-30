@@ -133,8 +133,8 @@ impl Page {
         self.mapcount.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn dec_mapcount(&self) -> bool {
-        self.mapcount.fetch_sub(1, Ordering::Relaxed) == 1
+    pub fn dec_mapcount(&self) -> i32 {
+        self.mapcount.fetch_sub(1, Ordering::Relaxed)
     }
 
     pub fn set_mapcount(&self, count: i32) {
