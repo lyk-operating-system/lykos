@@ -4,6 +4,7 @@ use crate::boot::HHDM_REQUEST;
 use core::ops::{Add, Sub};
 
 pub mod buddy;
+pub mod mmio;
 pub mod page;
 pub mod slub;
 pub mod vm;
