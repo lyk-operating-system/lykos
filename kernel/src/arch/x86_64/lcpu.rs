@@ -5,7 +5,7 @@ use crate::arch::msr;
 #[inline(always)]
 pub fn halt() {
     unsafe {
-        asm!("hlt", options(nomem, nostack));
+        asm!("hlt", options(nostack));
     }
 }
 
@@ -19,14 +19,14 @@ pub fn halt_forever() -> ! {
 #[inline(always)]
 pub fn irq_enable() {
     unsafe {
-        asm!("cli", options(nomem, nostack));
+        asm!("sti", options(nostack));
     }
 }
 
 #[inline(always)]
 pub fn irq_disable() {
     unsafe {
-        asm!("sti", options(nomem, nostack));
+        asm!("cli", options(nostack));
     }
 }
 
@@ -34,6 +34,11 @@ pub fn irq_disable() {
 pub fn irq_are_enabled() -> bool {
     let flags: usize;
 
+    // `pushf` and `pop` touch the stack below 'rsp`.
+    // `nomem` is correct here because the stack slot used is not
+    // observable by Rust code.
+    // 'nostack' could also work because the red zone is disabled,
+    // but it is omitted either way.
     unsafe {
         asm!(
             "pushf",
@@ -65,6 +70,7 @@ pub fn irq_restore(was_enabled: bool) {
 #[inline(always)]
 pub fn cpu_local_base() -> *mut u8 {
     let ptr: *mut u8;
+
     unsafe {
         asm!(
             "mov {}, gs:[0]",
@@ -72,6 +78,7 @@ pub fn cpu_local_base() -> *mut u8 {
             options(nostack, preserves_flags),
         );
     }
+
     ptr
 }
 

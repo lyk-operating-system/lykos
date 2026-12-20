@@ -3,7 +3,7 @@ use core::arch::asm;
 #[inline(always)]
 pub fn halt() {
     unsafe {
-        asm!("wfi", options(nomem, nostack));
+        asm!("wfi", options(nostack));
     }
 }
 
@@ -17,14 +17,14 @@ pub fn halt_forever() -> ! {
 #[inline(always)]
 pub fn irq_enable() {
     unsafe {
-        asm!("msr daifclr, #0b0010", options(nomem, nostack));
+        asm!("msr daifclr, #0b0010", options(nostack));
     }
 }
 
 #[inline(always)]
 pub fn irq_disable() {
     unsafe {
-        asm!("msr daifset, #0b0010", options(nomem, nostack));
+        asm!("msr daifset, #0b0010", options(nostack));
     }
 }
 
@@ -34,7 +34,7 @@ pub fn irq_are_enabled() -> bool {
 
     unsafe {
         asm!(
-            "msr {}, daif",
+            "mrs {}, daif",
             out(reg) daif,
             options(nomem, nostack, preserves_flags)
         );
