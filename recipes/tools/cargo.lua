@@ -1,5 +1,4 @@
 local VERSION <const> = "2026-10-01"
-local HOST_ARCH <const> = "x86_64"
 
 local ARCHES <const> = {
     x86_64 = {
@@ -30,13 +29,13 @@ local function rust_std_archive(target, checksum)
     )
 end
 
-local host = ARCHES[HOST_ARCH]
+local host = ARCHES[chariot.host_arch]
 local target = ARCHES[chariot.target_arch]
 
-assert(host, "Unsupported Rust host architecture: " .. HOST_ARCH)
+assert(host, "Unsupported Rust host architecture: " .. chariot.host_arch)
 assert(target, "Unsupported Rust target architecture: " .. chariot.target_arch)
 
-local host_target = HOST_ARCH .. "-unknown-linux-gnu"
+local host_target = chariot.host_arch .. "-unknown-linux-gnu"
 local target_triple = chariot.target_arch .. "-unknown-none"
 
 return Tool {
