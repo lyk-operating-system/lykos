@@ -12,11 +12,11 @@ return Package {
     env = {
         PROFILE = GetOption("buildtype")
     },
-    build = [[
+    build = { [[
         make -C $SOURCE_DIR \
             RUST_PROFILE=$PROFILE \
             BUILD_DIR=$BUILD_DIR
-    ]],
+    ]], network = true },
     install = [[
         make -C $SOURCE_DIR \
             install \

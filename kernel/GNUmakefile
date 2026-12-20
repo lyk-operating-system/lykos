@@ -5,7 +5,7 @@ MAKEFLAGS += -rR
 # Name of the final executable will have.
 OUTPUT := kernel
 
-RUST_TARGET  ?= x86_64-unknown-none
+RUST_TARGET  ?= $(ARCH)-unknown-none
 RUST_PROFILE ?= dev
 
 RUST_PROFILE_SUBDIR := $(RUST_PROFILE)
@@ -16,7 +16,7 @@ endif
 .PHONY: all
 all:
 	RUSTFLAGS="-C relocation-model=static" cargo build \
-	    --target $(RUST_TARGET) \
+		--target $(RUST_TARGET) \
 		--profile $(RUST_PROFILE) \
 		--target-dir $(BUILD_DIR)
 
