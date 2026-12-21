@@ -25,7 +25,6 @@ static HIGHER_HALF_ENTRIES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256
 
 pub struct Map {
     pml4: *mut PageTable,
-    deposit: TableDeposit,
     active_cpus: AtomicU64,
     pcid: u16,
 }
@@ -43,7 +42,6 @@ impl Map {
 
         Some(Self {
             pml4,
-            deposit: TableDeposit::new(),
             active_cpus: AtomicU64::new(0),
             pcid: 0,
         })
@@ -106,7 +104,8 @@ impl Map {
         Some(())
     }
 
-    pub fn unmap_range(&mut self, vaddr: VirtAddr, length: usize) {
+    #[must_use]
+    pub fn unmap_range(&mut self, vaddr: VirtAddr, length: usize) -> Option<()> {
         debug_assert!(vaddr.as_usize() % PAGE_SIZE == 0 && length % PAGE_SIZE == 0);
 
         let mut batch = TlbBatch::new();
@@ -126,8 +125,7 @@ impl Map {
                 let step = level_size(level);
 
                 if !entry.is_present() {
-                    offset += (align_down(curr_v.as_usize(), step) + step - curr_v.as_usize())
-                        .min(remaining);
+                    offset += (step - (curr_v.as_usize() & (step - 1))).min(remaining);
                     break;
                 }
                 if level > 1 && !entry.is_huge(level) {
@@ -135,15 +133,16 @@ impl Map {
                     continue;
                 }
                 if level > 1 && (curr_v.as_usize() % step != 0 || remaining < step) {
-                    table = self.split_huge(curr, idx, level, curr_v, &mut batch);
+                    // Flush before bailing: earlier entries in the range have already changed.
+                    let Some(child) = self.split_huge(curr, idx, level, curr_v, &mut batch) else {
+                        batch.flush(&self.active_cpus);
+                        return None;
+                    };
+                    table = child;
                     continue;
                 }
 
                 curr.set(idx, Pte::EMPTY);
-                let release = deposit_for_level(level);
-                if release > 0 {
-                    self.deposit.release_many(release);
-                }
                 batch.invalidate(curr_v, !is_user_addr(curr_v));
                 self.reclaim_empty(&path, level, curr_v, &mut batch);
                 offset += step;
@@ -152,15 +151,17 @@ impl Map {
         }
 
         batch.flush(&self.active_cpus);
+        Some(())
     }
 
+    #[must_use]
     pub fn protect_range(
         &mut self,
         vaddr: VirtAddr,
         length: usize,
         prot: VmProtection,
         cache: VmCache,
-    ) {
+    ) -> Option<()> {
         debug_assert!(vaddr.as_usize() % PAGE_SIZE == 0 && length % PAGE_SIZE == 0);
 
         let mut batch = TlbBatch::new();
@@ -178,8 +179,7 @@ impl Map {
                 let step = level_size(level);
 
                 if !entry.is_present() {
-                    offset += (align_down(curr_v.as_usize(), step) + step - curr_v.as_usize())
-                        .min(remaining);
+                    offset += (step - (curr_v.as_usize() & (step - 1))).min(remaining);
                     break;
                 }
                 if level > 1 && !entry.is_huge(level) {
@@ -187,7 +187,12 @@ impl Map {
                     continue;
                 }
                 if level > 1 && (curr_v.as_usize() % step != 0 || remaining < step) {
-                    table = self.split_huge(curr, idx, level, curr_v, &mut batch);
+                    // Flush before bailing: earlier entries in the range have already changed.
+                    let Some(child) = self.split_huge(curr, idx, level, curr_v, &mut batch) else {
+                        batch.flush(&self.active_cpus);
+                        return None;
+                    };
+                    table = child;
                     continue;
                 }
 
@@ -202,6 +207,7 @@ impl Map {
         }
 
         batch.flush(&self.active_cpus);
+        Some(())
     }
 
     pub fn translate(&self, vaddr: VirtAddr) -> Option<PhysAddr> {
@@ -240,17 +246,7 @@ impl Map {
         debug_assert!(vaddr.as_usize() % size == 0 && paddr.as_usize() % size == 0);
 
         let level = size_to_level(size);
-        let reserved = deposit_for_level(level);
-        if reserved > 0 {
-            self.deposit.reserve_many(reserved)?;
-        }
-
-        let Some(leaf_table) = self.walk_or_alloc(vaddr, level, batch) else {
-            if reserved > 0 {
-                self.deposit.release_many(reserved);
-            }
-            return None;
-        };
+        let leaf_table = self.walk_or_alloc(vaddr, level, batch)?;
 
         let idx = pt_index(vaddr, level);
         let huge = level > 1;
@@ -258,18 +254,18 @@ impl Map {
         let table = unsafe { &*leaf_table };
         let old = table.get(idx);
 
-        if old.is_present() {
-            if old.is_huge(level) && reserved > 0 {
-                self.deposit.release_many(reserved);
-            } else if !old.is_huge(level) && level > 1 {
-                self.free_subtree(old.table_ptr(), level - 1, batch);
-            }
-            batch.invalidate(vaddr, !is_user_addr(vaddr));
-        } else {
+        if !old.is_present() {
             inc_mapcount(leaf_table);
         }
 
         table.set(idx, new_pte);
+
+        if old.is_present() {
+            batch.invalidate(vaddr, !is_user_addr(vaddr));
+            if level > 1 && !old.is_huge(level) {
+                self.free_subtree(old.table_ptr(), level - 1, vaddr, batch);
+            }
+        }
         Some(())
     }
 
@@ -290,7 +286,7 @@ impl Map {
 
             if entry.is_present() {
                 table = if entry.is_huge(level) {
-                    self.split_huge(curr, idx, level, vaddr, batch)
+                    self.split_huge(curr, idx, level, vaddr, batch)?
                 } else {
                     entry.table_ptr()
                 };
@@ -298,7 +294,7 @@ impl Map {
             }
 
             let Some((child_ptr, child_phys)) = alloc_table(0) else {
-                self.rollback(&allocated, level + 1, batch);
+                self.rollback(&allocated, level + 1, vaddr, batch);
                 return None;
             };
 
@@ -312,16 +308,16 @@ impl Map {
     }
 
     fn split_huge(
-        &mut self,
+        &self,
         parent: &PageTable,
         idx: usize,
         level: usize,
         vaddr: VirtAddr,
         batch: &mut TlbBatch,
-    ) -> *mut PageTable {
+    ) -> Option<*mut PageTable> {
         let entry = parent.get(idx);
         let child_size = level_size(level - 1);
-        let (child_ptr, child_phys) = self.deposit.pop(512);
+        let (child_ptr, child_phys) = alloc_table(512)?;
 
         let base_phys = entry.addr(level).as_usize();
         let child_is_huge = level == 3;
@@ -346,7 +342,7 @@ impl Map {
         let huge_base = VirtAddr(align_down(vaddr.as_usize(), level_size(level)));
         batch.invalidate(huge_base, !is_user_addr(vaddr));
         batch.flush(&self.active_cpus);
-        child_ptr
+        Some(child_ptr)
     }
 
     fn reclaim_empty(
@@ -368,22 +364,24 @@ impl Map {
         }
     }
 
-    fn free_subtree(&mut self, table: *mut PageTable, level: usize, batch: &mut TlbBatch) {
-        if level > 1 {
-            let table_ref = unsafe { &*table };
-            for i in 0..512 {
-                let entry = table_ref.get(i);
-                if !entry.is_present() {
-                    continue;
-                }
-                if entry.is_huge(level) {
-                    let release = deposit_for_level(level);
-                    if release > 0 {
-                        self.deposit.release_many(release);
-                    }
-                } else {
-                    self.free_subtree(entry.table_ptr(), level - 1, batch);
-                }
+    fn free_subtree(
+        &self,
+        table: *mut PageTable,
+        level: usize,
+        base: VirtAddr,
+        batch: &mut TlbBatch,
+    ) {
+        let table_ref = unsafe { &*table };
+        for i in 0..512 {
+            let entry = table_ref.get(i);
+            if !entry.is_present() {
+                continue;
+            }
+            let vaddr = base + i * level_size(level);
+            if level > 1 && !entry.is_huge(level) {
+                self.free_subtree(entry.table_ptr(), level - 1, vaddr, batch);
+            } else {
+                batch.invalidate(vaddr, !is_user_addr(vaddr));
             }
         }
         batch.defer_free(table, &self.active_cpus);
@@ -393,6 +391,7 @@ impl Map {
         &self,
         allocated: &[Option<(*mut PageTable, usize)>; 4],
         from_level: usize,
+        vaddr: VirtAddr,
         batch: &mut TlbBatch,
     ) {
         for &(parent, idx) in allocated[from_level - 1..4].iter().flatten() {
@@ -400,6 +399,7 @@ impl Map {
             let child = parent_ref.get(idx).table_ptr();
             parent_ref.set(idx, Pte::EMPTY);
             dec_mapcount(parent);
+            batch.invalidate(vaddr, !is_user_addr(vaddr));
             batch.defer_free(child, &self.active_cpus);
         }
     }
@@ -413,76 +413,17 @@ impl Drop for Map {
         for i in 0..256 {
             let entry = pml4.get(i);
             if entry.is_present() {
-                self.free_subtree(entry.table_ptr(), 3, &mut batch);
+                self.free_subtree(
+                    entry.table_ptr(),
+                    3,
+                    VirtAddr(i * level_size(4)),
+                    &mut batch,
+                );
             }
         }
 
         batch.defer_free(self.pml4, &self.active_cpus);
         batch.flush(&self.active_cpus);
-    }
-}
-
-/*
- * TableDeposit
- */
-
-/// Pool of pre-allocated 4 KiB page tables reserved for splitting huge pages,
-/// ensuring that page-table allocation cannot fail during the operation.
-pub struct TableDeposit {
-    head: *mut PageTable,
-}
-
-impl TableDeposit {
-    pub const fn new() -> Self {
-        Self { head: null_mut() }
-    }
-
-    pub fn reserve_many(&mut self, count: usize) -> Option<()> {
-        for i in 0..count {
-            let Some((ptr, _)) = alloc_table(0) else {
-                self.release_many(i);
-                return None;
-            };
-            unsafe { *(ptr as *mut *mut PageTable) = self.head };
-            self.head = ptr;
-        }
-        Some(())
-    }
-
-    pub fn pop(&mut self, used_entries: i32) -> (*mut PageTable, PhysAddr) {
-        assert!(
-            !self.head.is_null(),
-            "TableDeposit underflow: missing pre-allocated table"
-        );
-
-        let ptr = self.head;
-        unsafe {
-            self.head = *(ptr as *mut *mut PageTable);
-            (*ptr).set(0, Pte::EMPTY);
-        }
-
-        let phys = virt_to_phys(ptr);
-        Page::from_phys(phys).unwrap().set_mapcount(used_entries);
-        (ptr, phys)
-    }
-
-    pub fn release_one(&mut self) {
-        let (ptr, _) = self.pop(0);
-        free_table(ptr);
-    }
-
-    pub fn release_many(&mut self, count: usize) {
-        for _ in 0..count {
-            self.release_one();
-        }
-    }
-}
-
-impl Drop for TableDeposit {
-    fn drop(&mut self) {
-        while !self.head.is_null() {
-            self.release_one();
-        }
     }
 }
 
@@ -534,14 +475,6 @@ fn size_to_level(size: usize) -> usize {
         PAGE_2MIB => 2,
         PAGE_1GIB => 3,
         _ => panic!("Invalid page size: {size:#x}"),
-    }
-}
-
-const fn deposit_for_level(level: usize) -> usize {
-    match level {
-        2 => 1,
-        3 => 513,
-        _ => 0,
     }
 }
 
