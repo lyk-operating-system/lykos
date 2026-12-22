@@ -1,11 +1,12 @@
 #![no_std]
 #![no_main]
 #![feature(negative_impls)]
-#![feature(offset_of_enum)]
 #![feature(stmt_expr_attributes)]
+#![allow(dead_code)]
 
 mod arch;
 mod boot;
+mod console;
 mod logger;
 mod memory;
 mod panic;
@@ -17,7 +18,18 @@ mod utils;
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kernel_main() -> ! {
+    arch::serial::init();
+
     assert!(boot::BASE_REVISION.is_supported());
+    console::init();
+
+    println!(
+        "{} v{} ({}) # {}\r\n",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        env!("TARGET_ARCH"),
+        env!("BUILD_TIMESTAMP"),
+    );
 
     arch::init::init_bootstrap_cpu();
 

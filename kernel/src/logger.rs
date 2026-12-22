@@ -1,36 +1,44 @@
 use core::fmt::{self, Write};
 
-use crate::{arch::serial, sync::spinlock::Spinlock};
+use crate::{arch::serial, console::Console, sync::spinlock::Spinlock};
 
 const BUFFER_SIZE: usize = 16 * 1024;
 
-pub struct LoggerBuffer {
+pub struct Logger {
     buffer: [u8; BUFFER_SIZE],
     position: usize,
+    console: Option<Console>,
 }
 
-pub static LOGGER_BUFFER: Spinlock<LoggerBuffer> = Spinlock::new(LoggerBuffer {
+pub static LOGGER: Spinlock<Logger> = Spinlock::new(Logger {
     buffer: [0; BUFFER_SIZE],
     position: 0,
+    console: None,
 });
 
-pub struct Logger;
+impl Logger {
+    pub fn set_console(&mut self, console: Console) {
+        self.console = Some(console);
+    }
+}
 
 impl Write for Logger {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let mut logger_buffer = LOGGER_BUFFER.lock();
+        // Some characters use multiple bytes. Don't cut them in half.
+        let mut len = s.len().min(BUFFER_SIZE - self.position);
+        while !s.is_char_boundary(len) {
+            len -= 1;
+        }
 
-        let bytes = s.as_bytes();
-        let available = BUFFER_SIZE.saturating_sub(logger_buffer.position);
-        let len = core::cmp::min(bytes.len(), available);
-
-        let start = logger_buffer.position;
-        let end = start + len;
-
-        logger_buffer.buffer[start..end].copy_from_slice(&bytes[..len]);
-        logger_buffer.position = end;
-
+        // Buffer
+        self.buffer[self.position..self.position + len].copy_from_slice(&s.as_bytes()[..len]);
+        self.position += len;
+        // Serial
         serial::write_str(s);
+        // Console
+        if let Some(console) = self.console.as_mut() {
+            console.write_str(s);
+        }
 
         Ok(())
     }

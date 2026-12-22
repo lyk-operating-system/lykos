@@ -1,10 +1,9 @@
 use core::fmt::{self, Write};
 
-use crate::logger::Logger;
+use crate::logger::LOGGER;
 
 pub fn _print(args: fmt::Arguments) {
-    let mut logger = Logger;
-    let _ = logger.write_fmt(args);
+    let _ = LOGGER.lock().write_fmt(args);
 }
 
 #[macro_export]
