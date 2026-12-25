@@ -2,10 +2,15 @@
 MAKEFLAGS += -rR
 .SUFFIXES:
 
-# Name of the final executable will have.
+# The name that the final executable will have.
 OUTPUT := kernel
 
-RUST_TARGET  ?= $(ARCH)-unknown-none
+ifeq ($(ARCH),aarch64)
+	RUST_TARGET ?= aarch64-unknown-none-softfloat
+else
+	RUST_TARGET ?= $(ARCH)-unknown-none
+endif
+
 RUST_PROFILE ?= dev
 
 RUST_PROFILE_SUBDIR := $(RUST_PROFILE)
@@ -15,7 +20,7 @@ endif
 
 .PHONY: all
 all:
-	RUSTFLAGS="-C relocation-model=static" cargo build \
+	cargo build \
 		--target $(RUST_TARGET) \
 		--profile $(RUST_PROFILE) \
 		--target-dir $(BUILD_DIR)
