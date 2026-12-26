@@ -2,9 +2,12 @@ mod pte;
 mod tlb;
 
 use crate::{
-    arch::paging::{
-        pte::{PageTable, Pte, PteFlags},
-        tlb::TlbBatch,
+    arch::{
+        msr::{self, Msr},
+        paging::{
+            pte::{PageTable, Pte, PteFlags},
+            tlb::TlbBatch,
+        },
     },
     memory::{
         GIB, KIB, MIB, PAGE_SIZE, PhysAddr, VirtAddr, VmCache, VmProtection, buddy, hhdm_offset,
@@ -438,6 +441,15 @@ pub fn init() {
         let (_, phys) = alloc_table(0).expect("Could not preallocate higher-half PML3 tables");
         slot.store(Pte::table(phys, flags).0, Ordering::Release);
     }
+
+    init_percpu();
+}
+
+pub fn init_percpu() {
+    // Setup PAT register.
+    // Write-Back | Write-Combining | Device (uncached)
+    let pat: u64 = 6 | (1 << 8) | (0 << 16);
+    unsafe { msr::write(Msr::Pat, pat) };
 }
 
 /*

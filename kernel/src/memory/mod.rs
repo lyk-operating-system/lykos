@@ -88,8 +88,10 @@ bitflags! {
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum VmCache {
-    Standard,
-    WriteThrough,
-    WriteCombine,
-    None,
+    /// Standard cached RAM.
+    WriteBack,
+    /// Framebuffers and streaming DMA (allows write gathering and unaligned access).
+    WriteCombining,
+    /// Strictly ordered MMIO registers (no caching, no speculation, no reordering).
+    Device,
 }

@@ -44,7 +44,7 @@ impl Segment {
 
 intrusive_adapter!(SegmentAdapter = &'static Segment: Segment { link => RBTreeAtomicLink });
 
-struct AddrSpace {
+pub struct AddrSpace {
     map: Map,
     segments: RBTree<SegmentAdapter>,
 }
@@ -70,7 +70,7 @@ pub fn init() {
         PhysAddr(0),
         4 * GIB,
         VmProtection::FULL,
-        VmCache::Standard,
+        VmCache::WriteBack,
     );
 
     let kernel_addr_response = KERNEL_ADDRESS_REQUEST
@@ -82,7 +82,7 @@ pub fn init() {
         PhysAddr(kernel_addr_response.physical_base() as usize),
         2 * MIB,
         VmProtection::FULL,
-        VmCache::Standard,
+        VmCache::WriteBack,
     );
 
     kernel_addr_space.map.load_map();

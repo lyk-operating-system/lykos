@@ -10,6 +10,7 @@ const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const PTE_HUGE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_E000;
 
 bitflags! {
+    /// On x86_64 PAT, PCD, PWT are repurposed as index bits into PAT.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct PteFlags: u64 {
         const PRESENT  = 1 << 0;
@@ -42,13 +43,7 @@ impl PteFlags {
             "No-read mapping unsupported on x86_64"
         );
 
-        let pat = if huge { Self::PAT_HUGE } else { Self::PAT_4K };
-        let cache_flags = match cache {
-            VmCache::Standard => Self::empty(),
-            _ => Self::PCD | pat,
-        };
-
-        let mut flags = Self::PRESENT | cache_flags;
+        let mut flags = Self::PRESENT;
         if prot.contains(VmProtection::WRITE) {
             flags |= Self::WRITE;
         }
@@ -63,6 +58,11 @@ impl PteFlags {
         if huge {
             flags |= Self::HUGE;
         }
+        flags |= match cache {
+            VmCache::WriteBack => Self::empty(),
+            VmCache::WriteCombining => Self::PWT,
+            VmCache::Device => Self::PCD,
+        };
         flags
     }
 }
