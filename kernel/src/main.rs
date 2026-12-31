@@ -34,6 +34,7 @@ unsafe extern "C" fn kernel_main() -> ! {
     arch::init::init_bootstrap_cpu();
 
     memory::buddy::init();
+    memory::kmem::init();
     memory::vm::init();
 
     arch::lcpu::halt_forever();
