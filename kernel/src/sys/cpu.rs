@@ -9,7 +9,7 @@ impl Cpu {
     pub const fn new(_self_ptr: *mut Cpu, cpu_id: usize) -> Self {
         Self {
             #[cfg(target_arch = "x86_64")]
-            _self_ptr,
+            self_ptr: _self_ptr,
             cpu_id,
         }
     }

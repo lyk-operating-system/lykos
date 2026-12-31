@@ -3,7 +3,9 @@ use bitflags::bitflags;
 use crate::boot::HHDM_REQUEST;
 use core::ops::{Add, Sub};
 
+pub mod alloc;
 pub mod buddy;
+pub mod kmem;
 pub mod mmio;
 pub mod page;
 pub mod slub;

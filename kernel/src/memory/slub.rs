@@ -1,6 +1,7 @@
 use bitfield_struct::bitfield;
 
 use crate::arch::atomic::{cmpxchg_double, percpu_cmpxchg_double};
+use crate::memory::PhysAddr;
 use crate::memory::buddy::free;
 use crate::memory::page::{Page, PageKind};
 use crate::read_once;
@@ -23,7 +24,7 @@ use core::{
     ptr::{self, NonNull},
 };
 
-pub(super) struct Cache {
+pub struct Cache {
     per_cpu: PerCpu<CacheCpu>,
 
     name: &'static str,
@@ -40,6 +41,9 @@ pub(super) struct Cache {
 
     nodes: [RawSpinlock<CacheNode>; MAX_NUMA_NODES],
 }
+
+unsafe impl Send for Cache {}
+unsafe impl Sync for Cache {}
 
 /*
  * The first two fields form the 16-byte cmpxchg16b operand on x86_64.
@@ -109,9 +113,7 @@ impl Cache {
         }
     }
 
-    /*
-     * Inlined fastpath.
-     */
+    /// Inlined fastpath.
     #[inline(always)]
     pub fn alloc(&self) -> Option<NonNull<u8>> {
         let freelist_offset = self.per_cpu.offset() + offset_of!(CacheCpu, freelist);
@@ -144,17 +146,15 @@ impl Cache {
         }
     }
 
-    /*
-     * Slowpath.
-     *
-     * Interrupts are disabled.
-     *
-     * SLUB's refill order:
-     *   1. Refill from the active slab's shared freelist.
-     *   2. Promote a slab from this CPU's partial list.
-     *   3. Refill active + CPU partial list from the node partial list.
-     *   4. Allocate a brand new slab.
-     */
+    /// Slowpath.
+    ///
+    /// Interrupts are disabled.
+    ///
+    /// SLUB's refill order:
+    ///   1. Refill from the active slab's shared freelist.
+    ///   2. Promote a slab from this CPU's partial list.
+    ///   3. Refill active + CPU partial list from the node partial list.
+    ///   4. Allocate a brand new slab.
     fn slab_alloc(&self) -> Option<NonNull<u8>> {
         // Steps 1, 2, and 3 share the same window with IRQs disabled.
         {
@@ -361,6 +361,129 @@ impl Cache {
         }
     }
 
+    /// Inlined fastpath.
+    #[inline(always)]
+    pub unsafe fn free(&self, object: NonNull<u8>) {
+        let obj_ptr = object.as_ptr();
+        let slab_ptr = unsafe { Slab::from_object(obj_ptr) };
+        let freelist_offset = self.per_cpu.offset() + offset_of!(CacheCpu, freelist);
+
+        loop {
+            unsafe {
+                let cpu_ptr = self.per_cpu.local_ptr();
+                let tid = read_once!((*cpu_ptr).tid);
+                compiler_fence(Ordering::SeqCst);
+                let active = read_once!((*cpu_ptr).active);
+
+                if slab_ptr != active {
+                    return self.slab_free(slab_ptr, obj_ptr);
+                }
+
+                let freelist = read_once!((*cpu_ptr).freelist);
+                self.set_freepointer(obj_ptr, freelist);
+
+                let success = percpu_cmpxchg_double(
+                    freelist_offset,
+                    freelist as u64,
+                    tid,
+                    obj_ptr as u64,
+                    self.next_tid(tid),
+                );
+
+                if success {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Slowpath.
+    ///
+    /// SLUB's free order:
+    ///   1. Locklessly push to `slab.freelist` if the slab is frozen, or already
+    ///      on `node.partial` and will not become empty.
+    ///   2. Lock IRQs, acquire `node.lock()` and push to `slab.freelist` to handle
+    ///      unfrozen slabs transitioning full->partial or partial->empty.
+    ///      (remove from `node.partial` if above `min_partial`).
+    ///   3. Return the empty slab to the buddy allocator.
+    fn slab_free(&self, slab_ptr: *mut Slab, object: *mut u8) {
+        let slab = unsafe { &*slab_ptr };
+
+        // 1.
+        loop {
+            let old_fl = unsafe { read_once!(slab.freelist) };
+            let old_cnt = unsafe { read_once!(slab.counters) };
+
+            let new_inuse = old_cnt.inuse() - 1;
+            let was_full = old_fl.is_null();
+            let is_empty = new_inuse == 0;
+
+            if !old_cnt.frozen() && (was_full || is_empty) {
+                break;
+            }
+
+            self.set_freepointer(object, old_fl);
+            let new_cnt = old_cnt.with_inuse(new_inuse);
+
+            if unsafe { slab.cmpxchg(old_fl, old_cnt, object, new_cnt) } {
+                return;
+            }
+        }
+
+        // 2.
+        let should_free = {
+            let _irq = IrqGuard::new();
+            let mut node = self.nodes[0].lock(); // TODO: use current NUMA node
+
+            loop {
+                let old_fl = unsafe { read_once!(slab.freelist) };
+                let old_cnt = unsafe { read_once!(slab.counters) };
+
+                let new_inuse = old_cnt.inuse() - 1;
+                let was_full = old_fl.is_null();
+                let was_frozen = old_cnt.frozen();
+
+                self.set_freepointer(object, old_fl);
+                let new_cnt = old_cnt.with_inuse(new_inuse);
+
+                if unsafe { slab.cmpxchg(old_fl, old_cnt, object, new_cnt) } {
+                    if was_frozen {
+                        // Another CPU froze it while we waited for `node.lock()`.
+                        break false;
+                    }
+
+                    if was_full {
+                        // Handle 1-object slabs that go straight from full to empty.
+                        if new_inuse == 0 && node.partial.length >= self.min_partial {
+                            break true;
+                        }
+                        unsafe {
+                            node.partial.push_front(NonNull::new_unchecked(slab_ptr));
+                        }
+                        break false;
+                    }
+
+                    // Previously partial, now empty.
+                    if new_inuse == 0 && node.partial.length > self.min_partial {
+                        unsafe {
+                            node.partial.remove(NonNull::new_unchecked(slab_ptr));
+                        }
+                        break true;
+                    }
+
+                    break false;
+                }
+            }
+        };
+
+        // 3.
+        if should_free {
+            unsafe {
+                free(&*Slab::page_ptr(slab_ptr));
+            }
+        }
+    }
+
     #[inline]
     fn get_freepointer(&self, object: *mut u8) -> *mut u8 {
         unsafe {
@@ -379,8 +502,8 @@ impl Cache {
         let slab = unsafe { &*slab_ptr };
 
         loop {
-            let old_fl = slab.freelist;
-            let old_cnt = slab.counters;
+            let old_fl = unsafe { read_once!(slab.freelist) };
+            let old_cnt = unsafe { read_once!(slab.counters) };
 
             let new_cnt = old_cnt
                 .with_inuse(old_cnt.objects())
@@ -422,7 +545,7 @@ pub struct Slab {
     // cmpxchg can be used on freelist and counters at once.
     freelist: *mut u8,
     counters: SlabCounters,
-    cache: *mut Cache,
+    pub cache: *mut Cache,
     list_node: ListNode,
 }
 
@@ -449,7 +572,7 @@ impl Slab {
     /// Allocates a page from the buddy allocator, initializes the
     /// slab metadata, builds the freelist, and returns
     /// `(slab, initial_freelist)` ready to bind to `CacheCpu`.
-    pub fn new(cache: &Cache) -> Option<(NonNull<Slab>, *mut u8)> {
+    fn new(cache: &Cache) -> Option<(NonNull<Slab>, *mut u8)> {
         let page = buddy::alloc(cache.order)?;
         let memory = (page.get_addr().as_usize() + hhdm_offset()) as *mut u8;
 
@@ -485,8 +608,18 @@ impl Slab {
         Some((slab_ptr, memory))
     }
 
+    unsafe fn from_object(object: *mut u8) -> *mut Slab {
+        let phys = (object as usize) - hhdm_offset();
+        let head = Page::from_phys(PhysAddr(phys))
+            .expect("Slab object outside physical memory")
+            .head();
+
+        debug_assert_eq!(head.kind(), PageKind::Slab);
+        unsafe { ptr::addr_of_mut!((*head.data.get()).slab).cast::<Slab>() }
+    }
+
     #[inline]
-    pub unsafe fn cmpxchg(
+    unsafe fn cmpxchg(
         &self,
         old_fl: *mut u8,
         old_cnt: SlabCounters,
@@ -507,7 +640,7 @@ impl Slab {
     /// Recover the owning `Page` from a raw `*mut Slab`.
     /// Note: pass a raw pointer derived from `*mut Page` rather than `&Slab`
     /// so pointer provenance covers the full `Page`.
-    pub unsafe fn page_ptr(slab: *mut Slab) -> *mut Page {
+    unsafe fn page_ptr(slab: *mut Slab) -> *mut Page {
         unsafe {
             slab.cast::<u8>()
                 .sub(core::mem::offset_of!(Page, data))
