@@ -99,6 +99,7 @@ impl Page {
         PhysAddr(index * PAGE_SIZE)
     }
 
+    /// `PhysAddr` must be alligned to `PAGE_SIZE`.
     pub fn from_phys(addr: PhysAddr) -> Option<&'static Page> {
         debug_assert!(addr.is_aligned_to(PAGE_SIZE));
         let idx = addr.as_usize() / PAGE_SIZE;
@@ -140,14 +141,5 @@ impl Page {
     pub fn set_mapcount(&self, count: i32) {
         debug_assert!(self.kind() != PageKind::Tail);
         self.mapcount.store(count, Ordering::Relaxed);
-    }
-
-    pub fn as_slab(&self) -> Option<&Slab> {
-        let head = self.head();
-        if head.kind() == PageKind::Slab {
-            Some(unsafe { &(*self.data.get()).slab })
-        } else {
-            None
-        }
     }
 }
