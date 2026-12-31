@@ -502,7 +502,9 @@ fn alloc_table(used_entries: i32) -> Option<(*mut PageTable, PhysAddr)> {
 }
 
 fn free_table(table: *mut PageTable) {
-    buddy::free(Page::from_phys(virt_to_phys(table)).unwrap());
+    unsafe {
+        buddy::free(Page::from_phys(virt_to_phys(table)).unwrap());
+    }
 }
 
 fn inc_mapcount(table: *const PageTable) {

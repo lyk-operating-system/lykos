@@ -195,7 +195,7 @@ pub fn alloc(order: u8) -> Option<&'static Page> {
     Some(page)
 }
 
-pub fn free(page: &'static Page) {
+pub unsafe fn free(page: &'static Page) {
     debug_assert!(!page.is_free(), "Double free of physical page");
     debug_assert!(
         page.kind() != PageKind::Tail,
